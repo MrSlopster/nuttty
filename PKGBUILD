@@ -11,7 +11,7 @@ depends=('gcc-libs')
 makedepends=('cargo')
 optdepends=('nut: monitor a locally connected UPS')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha512sums=('947285dd85b25a2d52620a38f7998c0ef68aea68f101f925f928ee9ee5c5cbe627a6b0921762ca3f582e32d54c02aa62ad0b48314601dc525f3256eee2a99f14')
+sha512sums=('8deda0b0ca890ae4658b5103e89d3e9445ebaef48fb95375d21750e65f220b4c3ba975b79241fc39b624be7b68218567e22e4239587b885dd986672ba78ef3c8')
 options=(!debug !lto)
 
 prepare() {
