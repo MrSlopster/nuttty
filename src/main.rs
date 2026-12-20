@@ -78,6 +78,31 @@ fn config_path() -> Option<std::path::PathBuf> {
         .map(|d| d.join("nuttty").join("config.toml"))
 }
 
+/// Parse a quoted config value starting after the opening `"`. Supports `\"`
+/// and `\\` escapes; rejects unclosed quotes and non-comment trailing text.
+fn parse_quoted(rest: &str) -> Result<String> {
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    let mut esc = false;
+    while let Some(c) = chars.next() {
+        if esc {
+            out.push(c);
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else if c == '"' {
+            let tail = chars.as_str().trim();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                bail!("unexpected trailing text after closing quote");
+            }
+            return Ok(out);
+        } else {
+            out.push(c);
+        }
+    }
+    bail!("unclosed quote")
+}
+
 /// Parse config text: flat TOML-style `key = "value"` lines. `origin` is
 /// only used to prefix error messages (the file path in real use).
 fn parse_config(text: &str, origin: &str, cfg: &mut Config) -> Result<()> {
@@ -92,14 +117,21 @@ fn parse_config(text: &str, origin: &str, cfg: &mut Config) -> Result<()> {
         // Quoted values keep everything up to the closing quote (so '#' is
         // literal inside quotes); unquoted values stop at an inline comment.
         let v = v.trim();
+        let owned;
         let v = if let Some(rest) = v.strip_prefix('"') {
-            rest.split_once('"').map_or(rest, |(inner, _)| inner)
+            owned = parse_quoted(rest).map_err(|e| anyhow::anyhow!("{origin}:{}: {e}", no + 1))?;
+            owned.as_str()
         } else {
             v.split_once('#').map_or(v, |(x, _)| x).trim_end()
         };
         match k.trim() {
-            "ups" => cfg.ups = Some(v.into()),
-            "host" => cfg.host = v.into(),
+            "ups" => cfg.ups = (!v.is_empty()).then(|| v.into()),
+            "host" => {
+                if v.is_empty() {
+                    bail!("{origin}:{}: host cannot be empty", no + 1);
+                }
+                cfg.host = v.into();
+            }
             "port" => {
                 cfg.port = v
                     .parse()
@@ -131,6 +163,7 @@ fn load_config_file(cfg: &mut Config) -> Result<()> {
 }
 
 /// Parse a positional `UPS[@HOST[:PORT]]` argument into the config.
+/// Supports bracketed IPv6 literals (`[::1]:3493`, `[::1]`) and bare IPv6 (`::1`).
 fn apply_spec(cfg: &mut Config, spec: &str) -> Result<()> {
     let (ups, hostpart) = match spec.split_once('@') {
         Some((u, h)) => (u, Some(h)),
@@ -140,12 +173,20 @@ fn apply_spec(cfg: &mut Config, spec: &str) -> Result<()> {
         cfg.ups = Some(ups.to_string());
     }
     if let Some(h) = hostpart {
-        match h.split_once(':') {
-            Some((host, port)) => {
-                cfg.host = host.to_string();
+        if let Some(rest) = h.strip_prefix('[') {
+            let (host, tail) = rest.split_once(']').context("unclosed '[' in host")?;
+            cfg.host = host.to_string();
+            if let Some(port) = tail.strip_prefix(':') {
                 cfg.port = port.parse().context("bad port")?;
+            } else if !tail.is_empty() {
+                bail!("unexpected text after ']' in host");
             }
-            None => cfg.host = h.to_string(),
+        } else if h.matches(':').count() == 1 {
+            let (host, port) = h.split_once(':').unwrap();
+            cfg.host = host.to_string();
+            cfg.port = port.parse().context("bad port")?;
+        } else {
+            cfg.host = h.to_string();
         }
     }
     Ok(())
@@ -233,15 +274,15 @@ fn main() -> Result<()> {
     let (update_tx, update_rx) = mpsc::channel::<Update>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     {
-        let ups = ups.clone();
-        let host = cfg.host.clone();
-        let (port, user, pass) = (cfg.port, cfg.user.clone(), cfg.pass.clone());
-        let interval = Duration::from_millis(cfg.interval_ms.max(250));
-        thread::spawn(move || {
-            worker(
-                client, ups, host, port, user, pass, interval, update_tx, cmd_rx,
-            )
-        });
+        let wcfg = WorkerCfg {
+            ups: ups.clone(),
+            host: cfg.host.clone(),
+            port: cfg.port,
+            user: cfg.user.clone(),
+            pass: cfg.pass.clone(),
+            interval: Duration::from_millis(cfg.interval_ms.max(250)),
+        };
+        thread::spawn(move || worker(client, wcfg, update_tx, cmd_rx));
     }
 
     // Restores the terminal on every exit path, including panics — ratatui's
@@ -262,21 +303,26 @@ fn main() -> Result<()> {
     run(&mut terminal, &mut app, update_rx, cmd_tx)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn worker(
-    mut client: nut::NutClient,
+struct WorkerCfg {
     ups: String,
     host: String,
     port: u16,
     user: Option<String>,
     pass: Option<String>,
     interval: Duration,
+}
+
+fn worker(
+    mut client: nut::NutClient,
+    cfg: WorkerCfg,
     tx: mpsc::Sender<Update>,
     rx: mpsc::Receiver<WorkerCmd>,
 ) {
     let mut cmds_sent = false;
+    let mut rw_sent = false;
+    let mut rw_err_logged = false;
     loop {
-        let update = match client.list_vars(&ups) {
+        let update = match client.list_vars(&cfg.ups) {
             Ok(v) => Update::Vars(v),
             Err(e) => Update::Error(e.to_string()),
         };
@@ -285,54 +331,53 @@ fn worker(
             return; // UI is gone
         }
         // The supported command set and writable-variable list are static
-        // per device: fetch them once, after the first successful poll
-        // proves the connection works.
+        // per device: fetch them once, after a successful poll proves the
+        // connection works, retrying independently if either fails.
         if polled_ok && !cmds_sent {
-            if let Ok(cmds) = client.list_cmds(&ups) {
+            if let Ok(cmds) = client.list_cmds(&cfg.ups) {
                 cmds_sent = true;
                 if tx.send(Update::Cmds(cmds)).is_err() {
                     return;
                 }
-                // Surface an RW-listing failure in the log rather than
-                // silently showing a menu with no settings section.
-                let rw_update = match client.list_rw(&ups) {
-                    Ok(rw) => Update::Rw(rw),
-                    Err(e) => Update::CmdResult {
-                        cmd: "LIST RW".into(),
-                        result: format!("ERR {e}"),
-                    },
-                };
-                if tx.send(rw_update).is_err() {
-                    return;
+            }
+        }
+        if polled_ok && cmds_sent && !rw_sent {
+            match client.list_rw(&cfg.ups) {
+                Ok(rw) => {
+                    rw_sent = true;
+                    if tx.send(Update::Rw(rw)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    // Surface the first RW-listing failure in the log rather
+                    // than silently showing a menu with no settings section.
+                    if !rw_err_logged {
+                        rw_err_logged = true;
+                        if tx.send(Update::Note(format!("LIST RW → ERR {e}"))).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         }
         // Pace polling on the command channel so a button press both runs
         // immediately and triggers a fresh poll right after.
-        match rx.recv_timeout(interval) {
+        match rx.recv_timeout(cfg.interval) {
             Ok(work) => {
-                let (label, result) = match (&user, &pass) {
+                let result = match (&cfg.user, &cfg.pass) {
                     (Some(u), Some(p)) => match &work {
-                        WorkerCmd::Inst(cmd) => (
-                            cmd.clone(),
-                            nut::instcmd(&host, port, &ups, cmd, u, p)
-                                .unwrap_or_else(|e| format!("ERR {e}")),
-                        ),
-                        WorkerCmd::Set { name, value } => (
-                            format!("SET {name}={value}"),
-                            nut::set_var(&host, port, &ups, name, value, u, p)
-                                .unwrap_or_else(|e| format!("ERR {e}")),
-                        ),
-                    },
-                    _ => {
-                        let label = match &work {
-                            WorkerCmd::Inst(cmd) => cmd.clone(),
-                            WorkerCmd::Set { name, value } => format!("SET {name}={value}"),
-                        };
-                        (label, "ERR no credentials — pass --user/--password or set NUTTTY_USER/NUTTTY_PASSWORD".into())
+                        WorkerCmd::Inst { cmd, .. } => {
+                            nut::instcmd(&cfg.host, cfg.port, &cfg.ups, cmd, u, p)
+                        }
+                        WorkerCmd::Set { name, value, .. } => {
+                            nut::set_var(&cfg.host, cfg.port, &cfg.ups, name, value, u, p)
+                        }
                     }
+                    .unwrap_or_else(|e| format!("ERR {e}")),
+                    _ => "ERR no credentials — pass --user/--password or set NUTTTY_USER/NUTTTY_PASSWORD".into(),
                 };
-                if tx.send(Update::CmdResult { cmd: label, result }).is_err() {
+                if tx.send(Update::CmdResult { work, result }).is_err() {
                     return;
                 }
             }
@@ -349,16 +394,19 @@ fn run(
     cmd_tx: mpsc::Sender<WorkerCmd>,
 ) -> Result<()> {
     let send_cmd = |app: &mut App, cmd: &str| {
-        let cmd = if cmd == "beeper" {
+        let (cmd, id) = if cmd == "beeper" {
             app.beeper_toggle_cmd()
         } else {
             // Menu-dispatched commands with a known effect (beeper.*) must
             // feed the overlay too, or a later `b` press resolves stale.
-            app.record_cmd_intent(cmd);
-            cmd
+            let id = app.record_cmd_intent(cmd);
+            (cmd, id)
         };
         app.note(format!("→ {cmd}"));
-        let _ = cmd_tx.send(WorkerCmd::Inst(cmd.to_string()));
+        let _ = cmd_tx.send(WorkerCmd::Inst {
+            cmd: cmd.to_string(),
+            id,
+        });
     };
     loop {
         while let Ok(u) = update_rx.try_recv() {
@@ -373,7 +421,7 @@ fn run(
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                     return Ok(());
                 }
-                match &app.mode {
+                match &mut app.mode {
                     Mode::Help => match k.code {
                         KeyCode::Char('q')
                         | KeyCode::Char('?')
@@ -420,7 +468,7 @@ fn run(
                     },
                     Mode::Confirm(cmd) => match k.code {
                         KeyCode::Char('y') | KeyCode::Char('Y') => {
-                            let cmd = cmd.clone();
+                            let cmd = std::mem::take(cmd);
                             send_cmd(app, &cmd);
                             app.mode = Mode::Normal;
                         }
@@ -428,38 +476,33 @@ fn run(
                         // to Normal, so a slip doesn't lose the user's place.
                         _ => app.mode = Mode::Menu,
                     },
-                    Mode::SetVar { name, buffer } => {
-                        let (name, mut buffer) = (name.clone(), buffer.clone());
-                        match k.code {
-                            KeyCode::Esc => app.mode = Mode::Menu,
-                            KeyCode::Enter => {
-                                if buffer.is_empty() {
-                                    app.note("empty value — Esc to cancel");
-                                } else {
-                                    app.note(format!("→ SET {name}={buffer}"));
-                                    app.pending_set(name.clone(), buffer.clone());
-                                    let _ = cmd_tx.send(WorkerCmd::Set {
-                                        name,
-                                        value: buffer,
-                                    });
-                                    app.mode = Mode::Normal;
-                                }
+                    Mode::SetVar { name, buffer } => match k.code {
+                        KeyCode::Esc => app.mode = Mode::Menu,
+                        KeyCode::Enter => {
+                            if buffer.is_empty() {
+                                app.note("empty value — Esc to cancel");
+                            } else {
+                                let name = std::mem::take(name);
+                                let value = std::mem::take(buffer);
+                                app.note(format!("→ SET {name}={value}"));
+                                let id = app.pending_set(name.clone(), value.clone());
+                                let _ = cmd_tx.send(WorkerCmd::Set { name, value, id });
+                                app.mode = Mode::Normal;
                             }
-                            KeyCode::Backspace => {
-                                buffer.pop();
-                                app.mode = Mode::SetVar { name, buffer };
-                            }
-                            // No length cap: the prefilled server value may be
-                            // arbitrarily long, and the server validates anyway.
-                            KeyCode::Char(c)
-                                if c.is_ascii_digit() || (c == '.' && !buffer.contains('.')) =>
-                            {
-                                buffer.push(c);
-                                app.mode = Mode::SetVar { name, buffer };
-                            }
-                            _ => {}
                         }
-                    }
+                        KeyCode::Backspace => {
+                            buffer.pop();
+                        }
+                        // Free-text input: RW variables are not all
+                        // numeric (ups.id, input.sensitivity=low/...).
+                        // The server validates; no cap, no charset gate.
+                        KeyCode::Char(c)
+                            if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            buffer.push(c);
+                        }
+                        _ => {}
+                    },
                     Mode::Normal => match k.code {
                         KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
                         KeyCode::Char('?') => app.mode = Mode::Help,
@@ -550,6 +593,19 @@ interval = 1500
         assert!(err.to_string().contains("bad port"));
         let err = parse_config("just words", "test", &mut cfg).unwrap_err();
         assert!(err.to_string().contains("expected `key = value`"));
+        let err = parse_config("password = \"unclosed", "test", &mut cfg).unwrap_err();
+        assert!(err.to_string().contains("unclosed quote"));
+        let err = parse_config("host = \"\"", "test", &mut cfg).unwrap_err();
+        assert!(err.to_string().contains("host cannot be empty"));
+    }
+
+    #[test]
+    fn config_escaped_quotes_and_empty_ups() {
+        let mut cfg = base();
+        let text = "ups = \"\"\npassword = \"a\\\"b\\\\c\" # comment\n";
+        parse_config(text, "test", &mut cfg).unwrap();
+        assert_eq!(cfg.ups, None);
+        assert_eq!(cfg.pass.as_deref(), Some(r#"a"b\c"#));
     }
 
     #[test]
@@ -574,7 +630,21 @@ interval = 1500
         assert_eq!(cfg.ups, None);
         assert_eq!(cfg.host, "server");
 
+        // IPv6 bracketed (with and without port) and bare.
+        let mut cfg = base();
+        apply_spec(&mut cfg, "myups@[::1]:3494").unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port), ("::1", 3494));
+
+        let mut cfg = base();
+        apply_spec(&mut cfg, "myups@[::1]").unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port), ("::1", 3493));
+
+        let mut cfg = base();
+        apply_spec(&mut cfg, "myups@::1").unwrap();
+        assert_eq!((cfg.host.as_str(), cfg.port), ("::1", 3493));
+
         let mut cfg = base();
         assert!(apply_spec(&mut cfg, "u@h:notaport").is_err());
+        assert!(apply_spec(&mut cfg, "u@[::1").is_err());
     }
 }

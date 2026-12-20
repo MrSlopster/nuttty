@@ -16,15 +16,70 @@ pub enum Update {
     /// Names of variables the device reports as writable.
     Rw(Vec<String>),
     Error(String),
+    /// A log line that is not a command result.
+    Note(String),
+    /// Outcome of a dispatched command, carrying the command itself so
+    /// failure handling never has to reverse-parse a display label.
     CmdResult {
-        cmd: String,
+        work: WorkerCmd,
         result: String,
     },
 }
 
 pub enum WorkerCmd {
-    Inst(String),
-    Set { name: String, value: String },
+    /// Instant command. `id` ties it to the overlay entry it created
+    /// via `pending_set` (0 = it created none).
+    Inst { cmd: String, id: u64 },
+    /// SET VAR. `id` ties it to its overlay entry.
+    Set {
+        name: String,
+        value: String,
+        id: u64,
+    },
+}
+
+impl WorkerCmd {
+    /// Human-readable form for the command log.
+    pub fn label(&self) -> String {
+        match self {
+            WorkerCmd::Inst { cmd, .. } => cmd.clone(),
+            WorkerCmd::Set { name, value, .. } => format!("SET {name}={value}"),
+        }
+    }
+
+    /// The variable this command's overlay entry lives under, if any.
+    fn overlay_key(&self) -> Option<&str> {
+        match self {
+            WorkerCmd::Inst { cmd, .. } if cmd.starts_with("beeper.") => Some("ups.beeper.status"),
+            WorkerCmd::Inst { .. } => None,
+            WorkerCmd::Set { name, .. } => Some(name),
+        }
+    }
+
+    fn id(&self) -> u64 {
+        match self {
+            WorkerCmd::Inst { id, .. } | WorkerCmd::Set { id, .. } => *id,
+        }
+    }
+}
+
+/// One in-flight write awaiting device confirmation.
+struct PendingWrite {
+    /// Value the variable is expected to become.
+    expected: String,
+    /// Device-reported value at dispatch time: needed to tell a genuine
+    /// confirmation from a stale poll that coincidentally matches the
+    /// expectation (an A→B→A sequence).
+    baseline: Option<String>,
+    /// Whether this write superseded an already in-flight write for the same
+    /// variable. Only then is a poll matching `baseline` ambiguous; an
+    /// idempotent write with no prior in-flight change confirms normally.
+    superseding: bool,
+    /// Whether any poll since dispatch differed from the baseline.
+    saw_change: bool,
+    sent: f64,
+    /// Dispatch id: an ERR result only invalidates the entry it created.
+    id: u64,
 }
 
 /// Which overlay currently owns the keyboard.
@@ -94,17 +149,20 @@ pub struct App {
     pub mode: Mode,
     /// Instant commands supported by the device: (name, description).
     pub cmds: Vec<(String, String)>,
+    /// True once the worker has fetched the command list from `upsd`.
+    pub cmds_loaded: bool,
     /// Writable variable names; listed in the menu after the commands.
     pub rw: Vec<String>,
     pub menu_state: ListState,
     /// Basic mode: only the summary panel, no charts or variable table.
     pub basic: bool,
-    /// In-flight writes: variable name → (expected value, when sent).
-    /// Some firmwares (CyberPower) refresh status vars only every ~12 s, so
-    /// decisions and display would otherwise run against stale state — e.g.
-    /// consecutive beeper toggles repeating the same command, or the value
-    /// editor prefilling a just-changed variable with its old value.
-    pending: HashMap<String, (String, f64)>,
+    /// In-flight writes by variable name. Some firmwares (CyberPower)
+    /// refresh status vars only every ~12 s, so decisions and display would
+    /// otherwise run against stale state — e.g. consecutive beeper toggles
+    /// repeating the same command, or the value editor prefilling a
+    /// just-changed variable with its old value.
+    pending: HashMap<String, PendingWrite>,
+    next_write_id: u64,
 }
 
 impl App {
@@ -125,10 +183,12 @@ impl App {
             buttons: Vec::new(),
             mode: Mode::Normal,
             cmds: Vec::new(),
+            cmds_loaded: false,
             rw: Vec::new(),
             menu_state: ListState::default(),
             basic: false,
             pending: HashMap::new(),
+            next_write_id: 0,
         }
     }
 
@@ -162,6 +222,7 @@ impl App {
             }
             Update::Cmds(c) => {
                 self.cmds = c;
+                self.cmds_loaded = true;
                 if self.menu_state.selected().is_none() && self.menu_len() > 0 {
                     self.menu_state.select(Some(0));
                 }
@@ -183,38 +244,47 @@ impl App {
                 // successful polls.
                 self.sweep_pending();
             }
-            Update::CmdResult { cmd, result } => {
-                // A failed command invalidates the optimistic state — but
-                // only if the stored intent is still *this* command's; a
-                // newer superseding write must survive an older failure.
+            Update::Note(msg) => self.note(msg),
+            Update::CmdResult { work, result } => {
+                // A failed command invalidates its own overlay entry — and
+                // only its own: a newer write to the same variable (even
+                // with the same value) carries a different dispatch id and
+                // must survive an older command's failure.
                 if result.starts_with("ERR") {
-                    if let Some(intent) = beeper_intent(&cmd) {
-                        if self
-                            .pending
-                            .get("ups.beeper.status")
-                            .is_some_and(|(v, _)| v == intent)
-                        {
-                            self.pending.remove("ups.beeper.status");
-                        }
-                    } else if let Some(rest) = cmd.strip_prefix("SET ") {
-                        if let Some((name, val)) = rest.split_once('=') {
-                            if self.pending.get(name).is_some_and(|(v, _)| v == val) {
-                                self.pending.remove(name);
-                            }
+                    if let Some(key) = work.overlay_key() {
+                        if self.pending.get(key).is_some_and(|pw| pw.id == work.id()) {
+                            self.pending.remove(key);
                         }
                     }
                 }
-                self.note(format!("{cmd} → {result}"));
+                self.note(format!("{} → {result}", work.label()));
             }
         }
     }
 
+    /// Raw device telemetry as a number (charts, gauges, trend). Never
+    /// overlay-aware: history and predictions must reflect the device.
     pub fn f(&self, key: &str) -> Option<f64> {
         get_f(&self.vars, key)
     }
 
-    pub fn s(&self, key: &str) -> &str {
-        self.vars.get(key).map(|s| s.as_str()).unwrap_or("–")
+    /// Canonical display value: trimmed and overlay-aware, "–" when the
+    /// variable is absent. Every UI read goes through this or
+    /// [`Self::display_val`] so no site can show stale or padded data.
+    pub fn s(&self, key: &str) -> String {
+        self.current_val(key)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| "–".into())
+    }
+
+    /// Like [`Self::s`], with " (pending…)" appended while an in-flight
+    /// write awaits device confirmation.
+    pub fn display_val(&self, key: &str) -> String {
+        match self.current_val(key) {
+            Some((v, true)) => format!("{v} (pending…)"),
+            Some((v, false)) => v,
+            None => "–".into(),
+        }
     }
 
     pub fn status(&self) -> &str {
@@ -270,25 +340,49 @@ impl App {
     }
 
     /// Record an in-flight write so decisions and display can use the
-    /// expected value until the device confirms it.
-    pub fn pending_set(&mut self, name: String, expected: String) {
-        let t = self.now();
-        self.pending.insert(name, (expected, t));
+    /// expected value until the device confirms it. Returns the dispatch
+    /// id to carry in the [`WorkerCmd`].
+    pub fn pending_set(&mut self, name: String, expected: String) -> u64 {
+        self.next_write_id += 1;
+        let id = self.next_write_id;
+        let superseding = self.pending.contains_key(&name);
+        let pw = PendingWrite {
+            expected,
+            baseline: self.vars.get(&name).map(|v| v.trim().to_string()),
+            superseding,
+            saw_change: false,
+            sent: self.now(),
+            id,
+        };
+        self.pending.insert(name, pw);
+        id
     }
 
     /// Record the expected effect of an instant command (menu-dispatched
     /// beeper commands must feed the overlay just like the `b` toggle).
-    pub fn record_cmd_intent(&mut self, cmd: &str) {
-        if let Some(intent) = beeper_intent(cmd) {
-            self.pending_set("ups.beeper.status".into(), intent.into());
+    /// Returns the dispatch id, or 0 if the command has no known effect.
+    pub fn record_cmd_intent(&mut self, cmd: &str) -> u64 {
+        let intent = if cmd == "beeper.toggle" {
+            // Toggle has no fixed target state: compute it like the b key.
+            Some(if self.beeper_enabled() {
+                "disabled"
+            } else {
+                "enabled"
+            })
+        } else {
+            beeper_intent(cmd)
+        };
+        match intent {
+            Some(v) => self.pending_set("ups.beeper.status".into(), v.into()),
+            None => 0,
         }
     }
 
     /// Current value of a variable, preferring an in-flight write.
     /// The bool is true while the value is pending device confirmation.
     pub fn current_val(&self, name: &str) -> Option<(String, bool)> {
-        if let Some((v, _)) = self.pending.get(name) {
-            return Some((v.clone(), true));
+        if let Some(pw) = self.pending.get(name) {
+            return Some((pw.expected.clone(), true));
         }
         // Trim: some firmwares pad string values with trailing whitespace.
         self.vars.get(name).map(|v| (v.trim().to_string(), false))
@@ -299,26 +393,45 @@ impl App {
     fn sweep_pending(&mut self) {
         let now = self.now();
         let vars = &self.vars;
-        self.pending.retain(|name, (expected, t0)| {
-            let confirmed = vars.get(name).is_some_and(|v| values_match(v, expected));
-            !confirmed && now - *t0 <= 30.0
+        self.pending.retain(|name, pw| {
+            if now - pw.sent > 30.0 {
+                return false;
+            }
+            let Some(cur) = vars.get(name) else {
+                return true;
+            };
+            if !pw.baseline.as_deref().is_some_and(|b| values_match(cur, b)) {
+                pw.saw_change = true;
+            }
+            // A poll equal to the expectation only confirms if it cannot be
+            // the stale pre-command value: either the expectation differs
+            // from the dispatch-time baseline, no earlier write was in flight
+            // (so an idempotent write confirms immediately), or the value has
+            // visibly changed at least once since dispatch (the A→B→A case).
+            let ambiguous = pw.superseding
+                && pw
+                    .baseline
+                    .as_deref()
+                    .is_some_and(|b| values_match(b, &pw.expected));
+            let confirmed = values_match(cur, &pw.expected) && (!ambiguous || pw.saw_change);
+            !confirmed
         });
     }
 
-    /// Resolve the beeper toggle against the pending optimistic state if a
-    /// toggle is still in flight, else against the device-reported status.
-    pub fn beeper_toggle_cmd(&mut self) -> &'static str {
-        let current = self
-            .current_val("ups.beeper.status")
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-        let (cmd, next) = if current.trim() == "enabled" {
-            ("beeper.disable", "disabled")
+    fn beeper_enabled(&self) -> bool {
+        self.current_val("ups.beeper.status")
+            .is_some_and(|(v, _)| v == "enabled")
+    }
+
+    /// Pick the beeper toggle command from the current (overlay-aware)
+    /// state and record its intent. Returns (command, dispatch id).
+    pub fn beeper_toggle_cmd(&mut self) -> (&'static str, u64) {
+        let cmd = if self.beeper_enabled() {
+            "beeper.disable"
         } else {
-            ("beeper.enable", "enabled")
+            "beeper.enable"
         };
-        self.pending_set("ups.beeper.status".into(), next.into());
-        cmd
+        (cmd, self.record_cmd_intent(cmd))
     }
 
     pub fn selected_action(&self) -> Option<MenuAction> {
@@ -334,23 +447,33 @@ impl App {
     /// Charge slope in %/s from a least-squares fit over the last 5 minutes.
     fn charge_slope(&self) -> Option<f64> {
         let now = self.now();
-        let pts: Vec<(f64, f64)> = self
-            .charge
-            .iter()
-            .copied()
-            .filter(|(t, _)| now - t <= 300.0)
-            .collect();
-        if pts.len() < 5 {
+        let mut count = 0usize;
+        let mut first_t = 0.0;
+        let mut last_t = 0.0;
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        for &(t, y) in self.charge.iter().filter(|(t, _)| now - t <= 300.0) {
+            if count == 0 {
+                first_t = t;
+            }
+            last_t = t;
+            sum_x += t;
+            sum_y += y;
+            count += 1;
+        }
+        if count < 5 || last_t - first_t < 60.0 {
             return None;
         }
-        if pts.last()?.0 - pts.first()?.0 < 60.0 {
-            return None;
+        let n = count as f64;
+        let mx = sum_x / n;
+        let my = sum_y / n;
+        let mut cov = 0.0;
+        let mut var = 0.0;
+        for &(t, y) in self.charge.iter().filter(|(t, _)| now - t <= 300.0) {
+            let dx = t - mx;
+            cov += dx * (y - my);
+            var += dx * dx;
         }
-        let n = pts.len() as f64;
-        let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
-        let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
-        let cov: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
-        let var: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
         (var > 0.0).then(|| cov / var)
     }
 
@@ -388,6 +511,9 @@ fn push(dq: &mut VecDeque<(f64, f64)>, t: f64, v: f64) {
 }
 
 pub fn fmt_dur(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "0m 00s".into();
+    }
     let s = secs.max(0.0) as u64;
     if s >= 3600 {
         format!("{}h {:02}m", s / 3600, s / 60 % 60)
@@ -407,9 +533,10 @@ mod tests {
         assert_eq!(fmt_dur(2040.0), "34m 00s");
         assert_eq!(fmt_dur(3600.0), "1h 00m");
         assert_eq!(fmt_dur(3900.0), "1h 05m");
-        // Negative and NaN must not panic or underflow.
+        // Negative, NaN, and infinity must not panic or overflow.
         assert_eq!(fmt_dur(-5.0), "0m 00s");
         assert_eq!(fmt_dur(f64::NAN), "0m 00s");
+        assert_eq!(fmt_dur(f64::INFINITY), "0m 00s");
     }
 
     #[test]
@@ -550,9 +677,13 @@ mod tests {
     fn pending_overlay_cleared_on_set_error() {
         let mut app = App::new("ups".into(), "localhost".into(), 3493);
         app.vars.insert("input.transfer.low".into(), "160".into());
-        app.pending_set("input.transfer.low".into(), "155".into());
+        let id = app.pending_set("input.transfer.low".into(), "155".into());
         app.apply(Update::CmdResult {
-            cmd: "SET input.transfer.low=155".into(),
+            work: WorkerCmd::Set {
+                name: "input.transfer.low".into(),
+                value: "155".into(),
+                id,
+            },
             result: "ERR ACCESS-DENIED".into(),
         });
         // Failed SET: fall back to the device-reported value.
@@ -571,17 +702,70 @@ mod tests {
         let mut app = App::new("ups".into(), "localhost".into(), 3493);
         app.vars
             .insert("ups.beeper.status".into(), "enabled".into());
-        app.beeper_toggle_cmd(); // → beeper.disable, pending "disabled"
-        app.beeper_toggle_cmd(); // → beeper.enable, pending "enabled"
-                                 // The *older* command fails after the newer one was dispatched:
-                                 // the newer optimistic state must survive.
+        let (cmd1, id1) = app.beeper_toggle_cmd(); // → beeper.disable, pending "disabled"
+        let _ = app.beeper_toggle_cmd(); // → beeper.enable, pending "enabled"
+                                         // The *older* command fails after the newer one was dispatched:
+                                         // the newer optimistic state must survive.
         app.apply(Update::CmdResult {
-            cmd: "beeper.disable".into(),
+            work: WorkerCmd::Inst {
+                cmd: cmd1.into(),
+                id: id1,
+            },
             result: "ERR DRIVER-NOT-CONNECTED".into(),
         });
         assert_eq!(
             app.current_val("ups.beeper.status"),
             Some(("enabled".into(), true))
+        );
+    }
+
+    #[test]
+    fn idempotent_write_confirms_without_timeout() {
+        let mut app = App::new("ups".into(), "localhost".into(), 3493);
+        app.vars
+            .insert("ups.beeper.status".into(), "enabled".into());
+        // Single idempotent command (no prior write in flight): next poll
+        // reporting "enabled" should confirm immediately, not wait 30 s.
+        app.record_cmd_intent("beeper.enable");
+        let mut v = BTreeMap::new();
+        v.insert("ups.beeper.status".to_string(), "enabled".to_string());
+        app.apply(Update::Vars(v));
+        assert_eq!(
+            app.current_val("ups.beeper.status"),
+            Some(("enabled".into(), false))
+        );
+    }
+
+    #[test]
+    fn superseding_roundtrip_waits_for_change() {
+        let mut app = App::new("ups".into(), "localhost".into(), 3493);
+        app.vars
+            .insert("ups.beeper.status".into(), "enabled".into());
+        app.beeper_toggle_cmd(); // → disabled
+        app.beeper_toggle_cmd(); // → enabled (superseding A→B→A)
+                                 // A stale poll still reading "enabled" must not prematurely confirm.
+        let mut v = BTreeMap::new();
+        v.insert("ups.beeper.status".to_string(), "enabled".to_string());
+        app.apply(Update::Vars(v));
+        assert_eq!(
+            app.current_val("ups.beeper.status"),
+            Some(("enabled".into(), true))
+        );
+        // Once the intermediate "disabled" state is observed, a subsequent
+        // "enabled" poll confirms the roundtrip.
+        let mut v = BTreeMap::new();
+        v.insert("ups.beeper.status".to_string(), "disabled".to_string());
+        app.apply(Update::Vars(v));
+        assert_eq!(
+            app.current_val("ups.beeper.status"),
+            Some(("enabled".into(), true))
+        );
+        let mut v = BTreeMap::new();
+        v.insert("ups.beeper.status".to_string(), "enabled".to_string());
+        app.apply(Update::Vars(v));
+        assert_eq!(
+            app.current_val("ups.beeper.status"),
+            Some(("enabled".into(), false))
         );
     }
 
@@ -598,7 +782,7 @@ mod tests {
         );
         // A `b` press right after must resolve against the intent, not the
         // stale device state — enable, not a repeated disable.
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.enable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.enable");
         // Commands without a known effect record nothing.
         let mut app2 = App::new("ups".into(), "localhost".into(), 3493);
         app2.record_cmd_intent("test.battery.start.quick");
@@ -622,8 +806,17 @@ mod tests {
     #[test]
     fn pending_times_out_during_outage() {
         let mut app = App::new("ups".into(), "localhost".into(), 3493);
-        app.pending
-            .insert("input.transfer.low".into(), ("155".into(), -40.0));
+        app.pending.insert(
+            "input.transfer.low".into(),
+            PendingWrite {
+                expected: "155".into(),
+                baseline: None,
+                superseding: false,
+                saw_change: false,
+                sent: -40.0,
+                id: 1,
+            },
+        );
         // No successful poll — only a connection error — yet the stale
         // pending entry must still expire.
         app.apply(Update::Error("connect refused".into()));
@@ -647,17 +840,17 @@ mod tests {
         // Trailing space: this firmware pads some string values.
         app.vars
             .insert("ups.beeper.status".into(), "enabled ".into());
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.disable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.disable");
         // Device status is still stale "enabled"; consecutive toggles must
         // alternate off the optimistic state, not repeat beeper.disable.
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.enable");
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.disable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.enable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.disable");
         // A poll confirming the expected state clears the optimism...
         let mut v = BTreeMap::new();
         v.insert("ups.beeper.status".to_string(), "disabled".to_string());
         app.apply(Update::Vars(v));
         // ...and the next toggle resolves from the device again.
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.enable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.enable");
     }
 
     #[test]
@@ -665,14 +858,18 @@ mod tests {
         let mut app = App::new("ups".into(), "localhost".into(), 3493);
         app.vars
             .insert("ups.beeper.status".into(), "enabled".into());
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.disable");
+        let (cmd, id) = app.beeper_toggle_cmd();
+        assert_eq!(cmd, "beeper.disable");
         app.apply(Update::CmdResult {
-            cmd: "beeper.disable".into(),
+            work: WorkerCmd::Inst {
+                cmd: cmd.into(),
+                id,
+            },
             result: "ERR ACCESS-DENIED".into(),
         });
         // The command failed, so the device state is unchanged: resolve from
         // the (still "enabled") reported status, not the failed intent.
-        assert_eq!(app.beeper_toggle_cmd(), "beeper.disable");
+        assert_eq!(app.beeper_toggle_cmd().0, "beeper.disable");
     }
 
     #[test]

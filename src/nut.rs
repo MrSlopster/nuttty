@@ -59,6 +59,8 @@ impl NutClient {
     }
 
     fn request_list(&mut self, what: &str, arg: &str) -> Result<Vec<String>> {
+        check_wire_token(what)?;
+        check_wire_token(arg)?;
         let res = (|| {
             let r = self.ensure()?;
             let cmd = if arg.is_empty() {
@@ -126,6 +128,8 @@ impl NutClient {
     }
 
     fn cmd_desc(&mut self, ups: &str, cmd: &str) -> Result<String> {
+        check_wire_token(ups)?;
+        check_wire_token(cmd)?;
         let res = (|| {
             let r = self.ensure()?;
             r.get_mut()
@@ -190,19 +194,23 @@ fn parse_tagged_line(l: &str, tag: &str) -> Option<(String, String)> {
 /// Send one authenticated request on its own short-lived connection, so the
 /// polling connection never carries auth state.
 fn authed_line(host: &str, port: u16, user: &str, pass: &str, line: &str) -> Result<String> {
+    let user_wire = format_wire_arg(user)?;
+    let pass_wire = format_wire_arg(pass)?;
     let s = connect(host, port, Duration::from_secs(5))?;
     let mut r = BufReader::new(s);
     let mut send = |line: String| -> Result<String> {
         r.get_mut().write_all(line.as_bytes())?;
         let mut resp = String::new();
-        r.read_line(&mut resp)?;
+        if r.read_line(&mut resp)? == 0 {
+            bail!("connection closed by upsd");
+        }
         Ok(resp.trim_end().to_string())
     };
-    let u = send(format!("USERNAME {user}\n"))?;
+    let u = send(format!("USERNAME {user_wire}\n"))?;
     if !u.starts_with("OK") {
         bail!("USERNAME: {u}");
     }
-    let p = send(format!("PASSWORD {pass}\n"))?;
+    let p = send(format!("PASSWORD {pass_wire}\n"))?;
     if !p.starts_with("OK") {
         bail!("PASSWORD: {p}");
     }
@@ -218,6 +226,8 @@ pub fn instcmd(
     user: &str,
     pass: &str,
 ) -> Result<String> {
+    check_wire_token(ups)?;
+    check_wire_token(cmd)?;
     authed_line(host, port, user, pass, &format!("INSTCMD {ups} {cmd}\n"))
 }
 
@@ -231,7 +241,38 @@ pub fn set_var(
     user: &str,
     pass: &str,
 ) -> Result<String> {
-    authed_line(host, port, user, pass, &set_var_line(ups, name, value))
+    let line = set_var_line(ups, name, value)?;
+    authed_line(host, port, user, pass, &line)
+}
+
+/// Reject CR/LF in any wire parameter to prevent line-protocol injection.
+fn check_no_newlines(s: &str) -> Result<()> {
+    if s.contains(['\r', '\n']) {
+        bail!("invalid control character in NUT protocol argument");
+    }
+    Ok(())
+}
+
+/// Validate an unquoted protocol token (UPS name, variable name, command).
+fn check_wire_token(s: &str) -> Result<()> {
+    check_no_newlines(s)?;
+    if s.chars().any(char::is_whitespace) {
+        bail!("unexpected whitespace in NUT protocol token");
+    }
+    Ok(())
+}
+
+/// Format an argument for NUT's line protocol, quoting only when needed.
+fn format_wire_arg(v: &str) -> Result<String> {
+    check_no_newlines(v)?;
+    if v.is_empty()
+        || v.chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        Ok(format!("\"{}\"", quote_value(v)))
+    } else {
+        Ok(v.to_string())
+    }
 }
 
 /// Escape a value for the wire: the exact inverse of `unquote`.
@@ -246,8 +287,11 @@ fn quote_value(v: &str) -> String {
     out
 }
 
-fn set_var_line(ups: &str, name: &str, value: &str) -> String {
-    format!("SET VAR {ups} {name} \"{}\"\n", quote_value(value))
+fn set_var_line(ups: &str, name: &str, value: &str) -> Result<String> {
+    check_wire_token(ups)?;
+    check_wire_token(name)?;
+    check_no_newlines(value)?;
+    Ok(format!("SET VAR {ups} {name} \"{}\"\n", quote_value(value)))
 }
 
 fn unquote(s: &str) -> String {
@@ -319,17 +363,28 @@ mod tests {
     #[test]
     fn set_var_wire_format() {
         assert_eq!(
-            set_var_line("myups", "input.transfer.low", "1.5"),
+            set_var_line("myups", "input.transfer.low", "1.5").unwrap(),
             "SET VAR myups input.transfer.low \"1.5\"\n"
         );
         // Quotes and backslashes in the value must be escaped on the wire.
         assert_eq!(
-            set_var_line("u", "n", r#"a"b\c"#),
+            set_var_line("u", "n", r#"a"b\c"#).unwrap(),
             "SET VAR u n \"a\\\"b\\\\c\"\n"
         );
+        // Newlines must be rejected to prevent protocol injection.
+        assert!(set_var_line("u", "n", "1\nINSTCMD u load.off").is_err());
+        assert!(set_var_line("u\n", "n", "1").is_err());
         // quote_value is the exact inverse of unquote.
         let tricky = r#"a"b\c \" end"#;
         assert_eq!(unquote(&format!("\"{}\"", quote_value(tricky))), tricky);
+    }
+
+    #[test]
+    fn wire_arg_quoting() {
+        assert_eq!(format_wire_arg("admin").unwrap(), "admin");
+        assert_eq!(format_wire_arg("my pass").unwrap(), "\"my pass\"");
+        assert_eq!(format_wire_arg(r#"p"a\s"#).unwrap(), r#""p\"a\\s""#);
+        assert!(format_wire_arg("bad\npass").is_err());
     }
 
     #[test]

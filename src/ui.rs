@@ -7,7 +7,8 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Axis, Block, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem, Paragraph, Row, Table,
+    Axis, Block, Cell, Chart, Clear, Dataset, Gauge, GraphType, List, ListItem, Paragraph, Row,
+    Table,
 };
 use ratatui::Frame;
 
@@ -114,9 +115,14 @@ fn draw_help_popup(f: &mut Frame) {
 
 fn draw_menu_popup(f: &mut Frame, app: &mut App) {
     if app.menu_len() == 0 {
+        let msg = if app.cmds_loaded {
+            "no commands or writable variables reported"
+        } else {
+            "command list not loaded yet (server unreachable?)"
+        };
         let rect = popup_area(f, 56, 3);
         f.render_widget(
-            Paragraph::new("command list not loaded yet (server unreachable?)")
+            Paragraph::new(msg)
                 .alignment(Alignment::Center)
                 .block(Block::bordered().title(" Commands ")),
             rect,
@@ -140,11 +146,12 @@ fn draw_menu_popup(f: &mut Frame, app: &mut App) {
         .collect();
     // Writable variables follow the commands; Enter opens the value editor.
     items.extend(app.rw.iter().map(|name| {
-        let (val, pending) = app.current_val(name).unwrap_or(("–".into(), false));
-        let suffix = if pending { " (pending…)" } else { "" };
         ListItem::new(Line::from(vec![
             Span::styled(format!(" set {name:<24}"), Style::new().fg(Color::Yellow)),
-            Span::styled(format!("current {val}{suffix} · Enter to edit"), gray()),
+            Span::styled(
+                format!("current {} · Enter to edit", app.display_val(name)),
+                gray(),
+            ),
         ]))
     }));
     let rect = popup_area(f, 78, app.menu_len() as u16 + 2);
@@ -157,20 +164,25 @@ fn draw_menu_popup(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_setvar_popup(f: &mut Frame, app: &App, name: &str, buffer: &str) {
-    let rect = popup_area(f, 46, 6);
-    let (val, pending) = app.current_val(name).unwrap_or(("–".into(), false));
-    let suffix = if pending { " (pending…)" } else { "" };
+    let current = format!("current: {}", app.display_val(name));
+    let content_w = name
+        .chars()
+        .count()
+        .max(current.chars().count())
+        .max(buffer.chars().count() + 6);
+    let width = (content_w as u16).saturating_add(6).max(46);
+    let rect = popup_area(f, width, 6);
     let lines = vec![
         Line::from(Span::styled(
             name.to_string(),
             Style::new().fg(Color::Yellow).bold(),
         )),
-        Line::from(format!("current: {val}{suffix}")),
+        Line::from(current),
         Line::from(vec![
             Span::raw("new: "),
             Span::styled(format!("{buffer}_"), Style::new().fg(Color::Cyan).bold()),
         ]),
-        Line::from(Span::styled("digits · Enter apply · Esc cancel", gray())),
+        Line::from(Span::styled("Enter apply · Esc cancel", gray())),
     ];
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
@@ -342,9 +354,9 @@ fn kv(label: &str, value: impl Into<String>) -> Line<'static> {
 fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     let title = format!(
         " {} {} · SN {} ",
-        app.s("device.mfr").trim(),
-        app.s("device.model").trim(),
-        app.s("device.serial").trim()
+        app.s("device.mfr"),
+        app.s("device.model"),
+        app.s("device.serial")
     );
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
@@ -397,14 +409,10 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
         app.s("output.voltage"),
         app.s("output.frequency")
     );
-    let (beeper, beeper_pending) = app
-        .current_val("ups.beeper.status")
-        .unwrap_or(("–".into(), false));
     let misc = format!(
-        "temp {} °C · beeper {}{}",
+        "temp {} °C · beeper {}",
         app.s("ups.temperature"),
-        beeper,
-        if beeper_pending { " (pending…)" } else { "" }
+        app.display_val("ups.beeper.status")
     );
     let lines = vec![
         Line::from(status_spans),
@@ -413,7 +421,7 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
         kv("Battery", batt),
         kv("Power", mains),
         kv("Misc", misc),
-        kv("Test", app.s("ups.test.result").to_string()),
+        kv("Test", app.s("ups.test.result")),
         Line::default(),
     ];
     f.render_widget(Paragraph::new(lines), secs[0]);
@@ -481,8 +489,8 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_vars(f: &mut Frame, app: &mut App, area: Rect) {
     let rows: Vec<Row> = app
         .vars
-        .iter()
-        .map(|(k, v)| Row::new([k.clone(), v.clone()]))
+        .keys()
+        .map(|k| Row::new([Cell::from(k.as_str()), Cell::from(app.display_val(k))]))
         .collect();
     let table = Table::new(rows, [Constraint::Fill(2), Constraint::Fill(3)])
         .header(Row::new(["variable", "value"]).style(gray().bold()))
